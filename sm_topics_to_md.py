@@ -7,11 +7,23 @@ from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
+try:
+    from bs4 import BeautifulSoup, NavigableString, Tag
+    from markdownify import MarkdownConverter
+except ImportError as error:
+    raise SystemExit(
+        "Install the converter dependency with: python -m pip install markdownify==1.2.4"
+    ) from error
+
 
 MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]<>])")
 SUPERMEMO_LINK = re.compile(r"SuperMemoElementNo=\((\d+)\)", re.IGNORECASE)
 AUTOLINK_URI = r"[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*"
 INLINE_HTML = ("b", "strong", "code", "sup", "mark")
+VOID_HTML = frozenset(
+    ("area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+     "meta", "param", "source", "track", "wbr")
+)
 
 
 def escape_text(text):
@@ -47,290 +59,78 @@ def parse_reference_date(value):
         return None
 
 
-class Converter(HTMLParser):
-    def __init__(self):
+class UnclosedTagScanner(HTMLParser):
+    def __init__(self, source):
         super().__init__(convert_charrefs=True)
-        self.parts = []
-        self.source_text = []
-        self.anchor = None
-        self.internal_links = []
-        self.formatted_internal_links = []
-        self.external_links = []
-        self.empty_external_links = []
-        self.emphasis_depth = 0
-        self.inline_tags = []
-        self.blockquotes = []
-        self.paragraph_tags = []
-        self.reference_start = None
-        self.reference_data = []
-        self.reference_dates = []
-        self.unresolved_reference_dates = []
-        self.references_with_dates = []
-        self.supermemo_separator = None
-        self.reference_separator = None
-        self.reference_has_embedded_content = False
-        self.heading = None
+        self.source = source
+        self.line_starts = [0] + [match.end() for match in re.finditer("\n", source)]
+        self.open_tags = {}
+        self.tags = []
+        self.token_ranges = []
 
-    def block(self):
-        self.parts.append("\n\n")
+    def source_offset(self):
+        line, column = self.getpos()
+        return self.line_starts[line - 1] + column
 
     def handle_starttag(self, tag, attrs):
-        if self.reference_start is not None and tag in ("br", "p", "li", "hr"):
-            self.reference_data.append("\n")
-        if self.reference_start is not None and tag not in ("br", "p", "span", "font", "h5", "b", "strong", "em", "i"):
-            self.reference_has_embedded_content = True
-        if tag == "a":
-            if self.anchor is not None:
-                raise ValueError("Nested links cannot be converted safely")
-            href = dict(attrs).get("href") or None
-            self.anchor = [href, [], []]
-        elif tag in INLINE_HTML:
-            self.inline_tags.append(tag)
-            if self.anchor is not None:
-                self.anchor[2].append(f"<{tag}>")
-            else:
-                self.parts.append(f"<{tag}>")
-        elif tag == "em":
-            if self.anchor is not None:
-                self.anchor[2].append("*")
-            else:
-                self.parts.append("*")
-            self.emphasis_depth += 1
-        elif tag == "supermemoreference":
-            if self.blockquotes:
-                raise ValueError("SuperMemo references inside blockquotes cannot be converted safely")
-            if self.reference_start is not None:
-                raise ValueError("Nested SuperMemo references cannot be converted safely")
-            separator = self.supermemo_separator
-            if separator is not None and any(part.strip() for part in self.parts[separator + 1:]):
-                separator = None
-            self.reference_separator = separator
-            self.supermemo_separator = None
-            self.block()
-            self.reference_start = len(self.parts)
-            self.reference_data = []
-            self.reference_has_embedded_content = False
-        elif tag == "blockquote":
-            if self.reference_start is not None:
-                raise ValueError("Blockquotes inside SuperMemo references cannot be converted safely")
-            self.block()
-            self.blockquotes.append(len(self.parts))
-        elif tag in ("p", "ul"):
-            if tag == "p":
-                self.paragraph_tags.append(len(self.inline_tags))
-            self.block()
-        elif re.fullmatch(r"h[1-6]", tag) and self.reference_start is None:
-            separator = self.supermemo_separator
-            supermemo_heading = separator is not None and not any(
-                part.strip() for part in self.parts[separator + 1:]
-            )
-            if not supermemo_heading:
-                self.block()
-                self.parts.append("#" * int(tag[1]) + " ")
-                self.heading = tag
-        elif tag == "li":
-            self.parts.append("\n- ")
-        elif tag == "br":
-            self.parts.append("  \n")
-        elif tag == "hr":
-            self.supermemo_separator = (
-                len(self.parts) if any(name == "supermemo" for name, _ in attrs) else None
-            )
-            self.parts.append("\n\n---\n\n")
+        start = self.source_offset()
+        end = start + len(self.get_starttag_text())
+        self.token_ranges.append((start, end))
+        if tag not in VOID_HTML:
+            record = [tag, start, end, None]
+            self.tags.append(record)
+            self.open_tags.setdefault(tag, []).append(record)
 
     def handle_startendtag(self, tag, attrs):
-        self.handle_starttag(tag, attrs)
+        start = self.source_offset()
+        self.token_ranges.append((start, start + len(self.get_starttag_text())))
 
     def handle_endtag(self, tag):
-        if tag == "a":
-            if self.anchor is None:
-                raise ValueError("Closing link without an opening link")
-            href, text_parts, formatted_parts = self.anchor
-            text = re.sub(r"\s+", " ", "".join(text_parts)).strip()
-            formatted_text = re.sub(r"\s+", " ", "".join(formatted_parts)).strip()
-            if not text:
-                if href is None:
-                    self.anchor = None
-                    return
-                match = SUPERMEMO_LINK.fullmatch(href)
-                if match:
-                    raise ValueError(
-                        f"Internal link to {match.group(1)} has no visible text"
-                    )
-                if "supermemoelementno" in href.lower():
-                    raise ValueError(f"Unrecognised SuperMemo link: {href}")
-                if any(c in href for c in "<>\n\r"):
-                    raise ValueError("External link has unsupported characters")
-                self.empty_external_links.append(href)
-                self.anchor = None
-                return
-            if href is None:
-                self.parts.append(formatted_text)
-                self.anchor = None
-                return
-            match = SUPERMEMO_LINK.fullmatch(href)
-            if match:
-                if any(c in text for c in r"|\[]"):
-                    raise ValueError("Wikilink label contains unsupported characters")
-                if re.search(r"</?(?:b|strong|code|sup|mark)>", formatted_text):
-                    raise ValueError("Formatted wikilink labels cannot be converted safely")
-                target = match.group(1)
-                self.parts.append(f"[[{target}|{text}]]")
-                self.internal_links.append((target, text))
-                if formatted_text != escape_text(text):
-                    self.formatted_internal_links.append(target)
-            else:
-                if "supermemoelementno" in href.lower():
-                    raise ValueError(f"Unrecognised SuperMemo link: {href}")
-                if any(c in href for c in "<>\n\r"):
-                    raise ValueError("External link has unsupported characters")
-                if text == href and formatted_text == escape_text(text) and re.fullmatch(AUTOLINK_URI, href):
-                    self.parts.append(f"<{href}>")
-                else:
-                    self.parts.append(f"[{formatted_text}](<{href}>)")
-                self.external_links.append((href, text))
-            self.anchor = None
-        elif tag in INLINE_HTML:
-            if tag not in self.inline_tags:
-                return
-            if self.inline_tags[-1] != tag:
-                raise ValueError("Overlapping inline formatting cannot be converted safely")
-            self.inline_tags.pop()
-            if self.anchor is not None:
-                self.anchor[2].append(f"</{tag}>")
-            else:
-                self.parts.append(f"</{tag}>")
-        elif tag == "em":
-            if not self.emphasis_depth:
-                raise ValueError("Closing emphasis without an opening tag")
-            if self.anchor is not None:
-                self.anchor[2].append("*")
-            else:
-                self.parts.append("*")
-            self.emphasis_depth -= 1
-        elif tag == "supermemoreference":
-            if self.reference_start is None:
-                raise ValueError("Closing SuperMemo reference without an opening tag")
-            lines = [line.strip() for line in "".join(self.reference_data).splitlines() if line.strip()]
-            reference_dates = []
-            dated_lines = []
-            for line in lines:
-                if re.match(r"^\s*#Date\s*:", line, re.IGNORECASE):
-                    date_value = re.sub(
-                        r"^\s*#Date\s*:\s*", "", line, flags=re.IGNORECASE
-                    )
-                    date = parse_reference_date(date_value)
-                    if date is None:
-                        self.unresolved_reference_dates.append(line.strip())
-                    else:
-                        reference_dates.append(date)
-                        dated_lines.append((date, date_value))
-            self.reference_dates.extend(reference_dates)
-            reference = "".join(self.parts[self.reference_start:])
-            self.parts[self.reference_start:] = [
-                re.sub(r"(?m)^([^\n#]*)#", r"\1\\#", reference)
-            ]
-            other_lines = [
-                line for line in lines
-                if not any(
-                    line.lower().startswith("#date")
-                    and line.split(":", 1)[-1].strip() == value
-                    for _, value in dated_lines
-                )
-            ]
-            date_only = not other_lines or (
-                len(other_lines) == 1 and other_lines[0].lower() == "#supermemo reference:"
-            )
-            if reference_dates:
-                self.references_with_dates.append(
-                    (self.reference_start, self.reference_separator, dated_lines,
-                     date_only, self.reference_has_embedded_content)
-                )
-            self.reference_start = None
-            self.block()
-        elif tag == "blockquote":
-            if not self.blockquotes:
-                raise ValueError("Closing blockquote without an opening tag")
-            start = self.blockquotes.pop()
-            quote = "".join(self.parts[start:])
-            quote = re.sub(r"\n[ \t]+", "\n", quote)
-            quote = re.sub(r"\n{3,}", "\n\n", quote).strip()
-            self.parts[start:] = [
-                "\n".join(f"> {line}" if line else ">" for line in quote.splitlines())
-            ]
-            self.supermemo_separator = None
-            self.block()
-        elif tag in ("p", "ul"):
-            if tag == "p" and self.paragraph_tags:
-                depth = self.paragraph_tags.pop()
-                while len(self.inline_tags) > depth:
-                    self.handle_endtag(self.inline_tags[-1])
-            self.block()
-        elif tag == self.heading:
-            self.heading = None
-            self.block()
+        start = self.source_offset()
+        end = self.source.find(">", start)
+        self.token_ranges.append((start, len(self.source) if end < 0 else end + 1))
+        if self.open_tags.get(tag):
+            self.open_tags[tag].pop()[3] = start
 
-    def handle_data(self, data):
-        self.source_text.append(data)
-        if self.reference_start is not None:
-            self.reference_data.append(re.sub(r"\s+", " ", data))
-        if self.anchor is not None:
-            self.anchor[1].append(data)
-            self.anchor[2].append(escape_text(data))
-        else:
-            text = escape_text(data)
-            current_line = "".join(self.parts).rsplit("\n", 1)[-1]
-            if re.fullmatch(r"[ \t]*(?:-[ \t]+)?", current_line):
-                text = re.sub(r"^([ \t]*)-(?=[ \t])", r"\1\\-", text)
-                text = re.sub(r"^([ \t]*)(#{1,6})(?=[ \t])", r"\1\\\2", text)
-            self.parts.append(text)
-
-    def result(self):
-        self.close()
-        if (self.anchor is not None or self.emphasis_depth or self.inline_tags
-                or self.blockquotes or self.reference_start is not None):
-            raise ValueError("Unclosed link, formatting, blockquote, or SuperMemo reference")
-        text = "".join(self.parts)
-        text = re.sub(r"\n[ \t]+", "\n", text)
-        text = re.sub(r"\n{3,}", "\n\n", text).strip()
-        return text
-
-    def remove_redundant_reference_dates(self, date):
-        for reference, separator, dated_lines, date_only, embedded in self.references_with_dates:
-            matching_lines = [value for line_date, value in dated_lines if line_date == date]
-            if not matching_lines:
-                continue
-            if date_only:
-                if embedded:
-                    raise ValueError("Cannot safely remove a date-only reference with embedded content")
-                self.parts[reference] = ""
-                if separator is not None:
-                    self.parts[separator] = ""
-            else:
-                count = 0
-                for value in matching_lines:
-                    pattern = (
-                        rf"(?mi)^[ \t]*\\#Date[ \t]*:[ \t]*{re.escape(value)}"
-                        rf"[ \t]*(?:\n|$)"
-                    )
-                    self.parts[reference], removed = re.subn(pattern, "", self.parts[reference])
-                    count += removed
-                if count != len(matching_lines):
-                    raise ValueError("Cannot safely remove a formatted or embedded reference date")
+    def handle_comment(self, data):
+        start = self.source_offset()
+        end = self.source.find("-->", start)
+        self.token_ranges.append((start, len(self.source) if end < 0 else end + 3))
 
 
-def visible_text(markdown):
-    markdown = re.sub(r"(?<!\\)</?(?:b|strong|code|sup|mark)>", "", markdown)
-    markdown = re.sub(r"\[\[(\d+)\|([^\]]+)\]\]", r"\2", markdown)
-    markdown = re.sub(r"(?<!\\)((?:\\\\)*)\[((?:\\.|[^\]])+)\]\(<[^>]+>\)", r"\1\2", markdown)
-    markdown = re.sub(rf"<({AUTOLINK_URI})>", lambda m: escape_text(m.group(1)), markdown)
-    markdown = re.sub(r"(?m)^(?:> ?)+", "", markdown)
-    markdown = re.sub(r"(?m)^---$", "", markdown)
-    markdown = re.sub(r"(?m)^- ", "", markdown)
-    markdown = re.sub(r"(?m)^#{1,6} ", "", markdown)
-    markdown = re.sub(r"(?<!\\)\*", "", markdown)
-    markdown = re.sub(r"\\([\\`*_\[\]<>#-])", r"\1", markdown)
-    return re.sub(r"\s+", "", markdown)
+def close_unclosed_tags(source):
+    scanner = UnclosedTagScanner(source)
+    scanner.feed(source)
+    scanner.close()
+    insertions = {}
+    repairs = []
+    removals = []
+    edits = []
+    for tag, start, tag_end, close_start in scanner.tags:
+        if close_start is not None:
+            continue
+        end = source.find("\n", tag_end)
+        if end < 0:
+            end = len(source)
+        elif end > 0 and source[end - 1] == "\r":
+            end -= 1
+        line = source.count("\n", 0, start) + 1
+        if ("\n" in source[start:tag_end]
+                or any(begin < end < finish for begin, finish in scanner.token_ranges)
+                or any(start < inner_start < end <= inner_close
+                       for _, inner_start, _, inner_close in scanner.tags
+                       if inner_close is not None)):
+            edits.append((start, tag_end, ""))
+            removals.append((tag, line))
+            continue
+        insertions.setdefault(end, []).append((start, tag))
+        repairs.append((tag, line))
+    for end, tags in insertions.items():
+        closing = "".join(f"</{tag}>" for _, tag in sorted(tags, reverse=True))
+        edits.append((end, end, closing))
+    for start, end, replacement in sorted(edits, reverse=True):
+        source = source[:start] + replacement + source[end:]
+    return source, repairs, removals
 
 
 def content_parent(entry, parents):
@@ -340,6 +140,130 @@ def content_parent(entry, parents):
     if parent is not None and parent.find("Content") is not None:
         return parent
     return None
+
+
+def reference_lines(reference):
+    parts = []
+    for node in reference.descendants:
+        if isinstance(node, Tag) and node.name in ("br", "p", "li", "hr"):
+            parts.append("\n")
+        elif isinstance(node, NavigableString):
+            parts.append(re.sub(r"\s+", " ", str(node)))
+    return [line.strip() for line in "".join(parts).splitlines() if line.strip()]
+
+
+class LibraryConverter(MarkdownConverter):
+    def __init__(self, source):
+        super().__init__(heading_style="ATX", bullets="-")
+        source = source.replace("\r\n", "\n").replace("\r", "\n")
+        self.soup = BeautifulSoup(source, "html.parser")
+        self.internal_links = []
+        self.markdown_internal_links = []
+        self.formatted_internal_links = []
+        self.external_links = []
+        self.empty_external_links = []
+        self.discarded_nested_links = []
+        self.reference_dates = []
+        self.unresolved_reference_dates = []
+        self.retained_matching_dates = []
+        self.reference_blocks = []
+        self.date = ""
+        for anchor in list(self.soup.find_all("a")):
+            if anchor.find_parent("a") is not None:
+                self.discarded_nested_links.append(anchor.sourceline)
+                anchor.unwrap()
+        for reference in self.soup.find_all("supermemoreference"):
+            for line in reference_lines(reference):
+                match = re.match(r"^#Date\s*:\s*(.*)$", line, re.IGNORECASE)
+                if match:
+                    date = parse_reference_date(match.group(1))
+                    if date:
+                        self.reference_dates.append(date)
+                    else:
+                        self.unresolved_reference_dates.append(line)
+
+    def convert_a(self, el, text, parent_tags):
+        href = el.get("href") or ""
+        matches = list(SUPERMEMO_LINK.finditer(href))
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous SuperMemo link: {href}")
+        if matches:
+            target = matches[0].group(1)
+            label = re.sub(r"\s+", " ", el.get_text()).strip()
+            if not label or label == f"#{target}":
+                rendered = f"[[{target}]]"
+            elif any(char in label for char in r"|\[]"):
+                rendered = f"[{escape_text(label)}](<{target}.md>)"
+                self.markdown_internal_links.append(target)
+            else:
+                rendered = f"[[{target}|{label}]]"
+            if el.find(["b", "strong", "em", "i", "code", "sup", "mark"]):
+                self.formatted_internal_links.append(target)
+            self.internal_links.append((target, label, rendered))
+            return rendered
+        if href and not text.strip():
+            self.empty_external_links.append(href)
+            return ""
+        if href:
+            self.external_links.append((href, el.get_text()))
+        return super().convert_a(el, text, parent_tags)
+
+    def convert_supermemoreference(self, el, text, parent_tags):
+        lines = reference_lines(el)
+        values = []
+        other_lines = []
+        for line in lines:
+            match = re.match(r"^#Date\s*:\s*(.*)$", line, re.IGNORECASE)
+            if match and parse_reference_date(match.group(1)) == self.date and self.date:
+                values.append(match.group(1))
+            elif line.lower() != "#supermemo reference:":
+                other_lines.append(line)
+        if values and not other_lines:
+            return ""
+        for value in values:
+            pattern = rf"(?mi)^[ \t]*\\?#Date[ \t]*:[ \t]*{re.escape(value)}[ \t]*(?:\n|$)"
+            text, count = re.subn(pattern, "", text)
+            if not count:
+                self.retained_matching_dates.append(value)
+        text = re.sub(r"(?m)^([^\n#]*)#", r"\1\\#", text).strip()
+        return f"\n\n{text}\n\n" if text else ""
+
+    def result(self, date):
+        self.date = date
+        for reference in list(self.soup.find_all("supermemoreference")):
+            lines = reference_lines(reference)
+            dates = [
+                parse_reference_date(match.group(1))
+                for line in lines
+                for match in [re.match(r"^#Date\s*:\s*(.*)$", line, re.IGNORECASE)]
+                if match
+            ]
+            other_lines = [
+                line for line in lines
+                if not re.match(r"^#Date\s*:", line, re.IGNORECASE)
+                and line.lower() != "#supermemo reference:"
+            ]
+            previous = reference.previous_sibling
+            while isinstance(previous, NavigableString) and not previous.strip():
+                previous = previous.previous_sibling
+            has_separator = (
+                isinstance(previous, Tag) and previous.name == "hr"
+                and previous.has_attr("supermemo")
+            )
+            if has_separator:
+                previous.decompose()
+            date_only = date and dates and all(value == date for value in dates) and not other_lines
+            if not date_only:
+                for heading in list(reference.find_all(["h1", "h2", "h3", "h4", "h5", "h6"])):
+                    heading.unwrap()
+                rendered = self.convert_soup(reference).strip()
+                if rendered:
+                    self.reference_blocks.append(
+                        ("---\n\n" if has_separator else "") + rendered
+                    )
+            reference.decompose()
+        text = self.convert_soup(self.soup).replace("\r\n", "\n").replace("\r", "\n")
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def main():
@@ -373,55 +297,86 @@ def main():
     total_empty_external = 0
     targets = set()
     formatted_internal_links = []
+    markdown_internal_links = []
     empty_external_links = []
+    discarded_nested_links = []
+    repaired_tags = []
+    removed_tags = []
     unresolved_reference_dates = []
+    retained_matching_dates = []
     no_date_entries = []
     for entry in entries:
         entry_id = entry.findtext("ID")
         if not entry_id or not re.fullmatch(r"[0-9]+", entry_id) or entry_id in outputs:
             raise ValueError(f"Invalid or duplicate ID: {entry_id}")
         content = entry.find("Content")
-        if len(content) != 1 or content[0].tag != "Question" or len(content[0]):
+        if ([field.tag for field in content] not in (["Question"], ["Question", "Answer"])
+                or any(len(field) for field in content)):
             raise ValueError(f"Unexpected content structure for entry {entry_id}")
-        converter = Converter()
-        converter.feed(content[0].text or "")
-        body = converter.result()
-        reference_dates = set(converter.reference_dates)
+        converters = []
+        for field in content:
+            html, repairs, removals = close_unclosed_tags(field.text or "")
+            repaired_tags.extend(
+                (entry_id, field.tag, tag, line) for tag, line in repairs
+            )
+            removed_tags.extend(
+                (entry_id, field.tag, tag, line) for tag, line in removals
+            )
+            converters.append((field.tag, LibraryConverter(html)))
+        reference_dates = {
+            date for _, converter in converters for date in converter.reference_dates
+        }
         unresolved_reference_dates.extend(
-            (entry_id, value) for value in converter.unresolved_reference_dates
+            (entry_id, value)
+            for _, converter in converters
+            for value in converter.unresolved_reference_dates
         )
         if len(reference_dates) > 1:
             raise ValueError(f"Conflicting SuperMemo reference dates for entry {entry_id}")
-        if reference_dates:
-            date = reference_dates.pop()
-        elif converter.unresolved_reference_dates:
-            date = ""
-        else:
-            history = entry.findtext("LearningData/RepHist") or ""
-            date = first_repetition_date(history, entry_id)
+        history = entry.findtext("LearningData/RepHist") or ""
+        date = first_repetition_date(history, entry_id) or (
+            reference_dates.pop() if reference_dates else ""
+        )
         if not date:
             no_date_entries.append(entry_id)
-        source_text = re.sub(r"\s+", "", "".join(converter.source_text))
-        if visible_text(body) != source_text:
-            raise ValueError(f"Text preservation check failed for entry {entry_id}")
-        converter.remove_redundant_reference_dates(date)
-        body = converter.result()
-        for target, label in converter.internal_links:
-            if f"[[{target}|{label}]]" not in body:
-                raise ValueError(f"Internal link preservation failed for entry {entry_id}")
-            targets.add(target)
-        for target, label in converter.internal_links:
-            if label == f"#{target}":
-                body = body.replace(f"[[{target}|{label}]]", f"[[{target}]]")
-        total_internal += len(converter.internal_links)
-        total_external += len(converter.external_links)
-        total_empty_external += len(converter.empty_external_links)
-        empty_external_links.extend(
-            (entry_id, href) for href in converter.empty_external_links
-        )
-        formatted_internal_links.extend(
-            (entry_id, target) for target in converter.formatted_internal_links
-        )
+        sections = []
+        reference_blocks = []
+        for tag, converter in converters:
+            body = converter.result(date)
+            reference_blocks.extend(converter.reference_blocks)
+            for target, label, rendered in converter.internal_links:
+                if rendered not in body and not any(
+                    rendered in reference for reference in converter.reference_blocks
+                ):
+                    raise ValueError(f"Internal link preservation failed for entry {entry_id}")
+                targets.add(target)
+            for target, label, _ in converter.internal_links:
+                if label == f"#{target}":
+                    body = body.replace(f"[[{target}|{label}]]", f"[[{target}]]")
+            total_internal += len(converter.internal_links)
+            total_external += len(converter.external_links)
+            total_empty_external += len(converter.empty_external_links)
+            empty_external_links.extend(
+                (entry_id, href) for href in converter.empty_external_links
+            )
+            discarded_nested_links.extend(
+                (entry_id, tag, line) for line in converter.discarded_nested_links
+            )
+            retained_matching_dates.extend(
+                (entry_id, value) for value in converter.retained_matching_dates
+            )
+            formatted_internal_links.extend(
+                (entry_id, target) for target in converter.formatted_internal_links
+            )
+            markdown_internal_links.extend(
+                (entry_id, target) for target in converter.markdown_internal_links
+            )
+            if len(converters) == 1:
+                sections.append(body)
+            else:
+                heading = "Extract" if tag == "Question" else "Comment"
+                sections.append(f"## {heading}" + (f"\n\n{body}" if body else ""))
+        body = "\n\n".join(section for section in sections + reference_blocks if section)
         parent = content_parent(entry, parents)
         parent_field = ""
         if parent is not None:
@@ -512,16 +467,46 @@ def main():
             "was not preserved",
             file=sys.stderr,
         )
+    for entry_id, target in markdown_internal_links:
+        print(
+            f"Warning: used a Markdown link to {target}.md in entry {entry_id} "
+            "because the label cannot be represented as a wikilink",
+            file=sys.stderr,
+        )
     for entry_id, count in sorted(Counter(entry_id for entry_id, _ in empty_external_links).items()):
         print(
             f"Warning: omitted {count} empty external links without visible text "
             f"in entry {entry_id}",
             file=sys.stderr,
         )
+    for entry_id, field, line in discarded_nested_links:
+        print(
+            f"Warning: discarded nested link in entry {entry_id}, "
+            f"{field}, line {line}; kept outer link",
+            file=sys.stderr,
+        )
+    for entry_id, field, tag, line in repaired_tags:
+        print(
+            f"Warning: closed unclosed <{tag}> at end of line {line} "
+            f"in entry {entry_id}, {field}",
+            file=sys.stderr,
+        )
+    for entry_id, field, tag, line in removed_tags:
+        print(
+            f"Warning: removed unclosed multiline <{tag}> opening tag "
+            f"in entry {entry_id}, {field}, line {line}",
+            file=sys.stderr,
+        )
     for entry_id, value in unresolved_reference_dates:
         print(
             f"Warning: no usable date in SuperMemo reference for entry {entry_id}; "
-            f"left date blank and retained {value}",
+            f"retained {value}",
+            file=sys.stderr,
+        )
+    for entry_id, value in retained_matching_dates:
+        print(
+            f"Warning: could not safely remove matching reference date {value} "
+            f"in entry {entry_id}",
             file=sys.stderr,
         )
 
